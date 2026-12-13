@@ -1057,7 +1057,7 @@
           <a class="github-link" id="githubLink" href="https://github.com/MoHanFox/AutoMBA" target="_blank" rel="noreferrer">
             <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .8a11.2 11.2 0 0 0-3.54 21.83c.56.1.77-.24.77-.54v-2.1c-3.12.68-3.78-1.33-3.78-1.33-.51-1.3-1.25-1.65-1.25-1.65-1.02-.7.08-.68.08-.68 1.13.08 1.73 1.16 1.73 1.16 1 1.72 2.63 1.22 3.27.93.1-.72.39-1.22.71-1.5-2.49-.28-5.1-1.25-5.1-5.54 0-1.22.43-2.22 1.15-3-.12-.28-.5-1.42.1-2.96 0 0 .94-.3 3.08 1.15a10.7 10.7 0 0 1 5.6 0c2.14-1.45 3.08-1.15 3.08-1.15.6 1.54.22 2.68.1 2.96.72.78 1.15 1.78 1.15 3 0 4.3-2.62 5.26-5.12 5.53.4.35.76 1.03.76 2.08v3.08c0 .3.2.65.78.54A11.2 11.2 0 0 0 12 .8Z"/></svg>
             <span class="github-name">MoHanFox/AutoMBA</span>
-            <span class="github-version">v1.0.0</span>
+            <span class="github-version">v1.1.0</span>
           </a>
         </div>
       </div>
@@ -1326,6 +1326,8 @@
       verifyBounded: "bounded proof",
       verifyFailed: "verification failed",
       verifySkipped: "verification skipped",
+      verifyUnchanged: "output unchanged",
+      verifyPartial: "some names were not compared",
       statStatements: "Statements",
       statChanged: "Rewritten",
       statMerged: "Merged",
@@ -1434,6 +1436,8 @@
       verifyBounded: "有界验证",
       verifyFailed: "验证失败",
       verifySkipped: "验证跳过",
+      verifyUnchanged: "输入未变化",
+      verifyPartial: "部分名称未比较",
       statStatements: "语句",
       statChanged: "改写",
       statMerged: "合并",
@@ -1661,6 +1665,7 @@
     if (v.status === "passed") return t("verifyPassed");
     if (v.status === "bounded") return t("verifyBounded");
     if (v.status === "failed") return t("verifyFailed");
+    if (v.status === "unchanged") return t("verifyUnchanged");
     return t("verifySkipped");
   }
 
@@ -1700,10 +1705,15 @@
       if (v.status === "passed") {
         const text = (v.message || "").includes("Z3") ? v.message : t("verified", { n: v.cases });
         add("pass", t("verification") + ": " + text);
+        if (Array.isArray(v.unchecked) && v.unchecked.length) {
+          add("info", t("verifyPartial") + ": " + v.unchecked.join(", "));
+        }
       } else if (v.status === "bounded") {
         add("info", t("verification") + ": " + (v.message || t("verifyBounded")));
       } else if (v.status === "failed") {
         add("fail", t("verification") + ": " + (v.message || t("verifyFailed")));
+      } else if (v.status === "unchanged") {
+        add("info", t("verification") + ": " + (v.message || t("verifyUnchanged")));
       } else {
         add("info", t("verification") + ": " + (v.message || t("verifySkipped")));
       }

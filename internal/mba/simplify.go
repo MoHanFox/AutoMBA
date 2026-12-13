@@ -14,6 +14,10 @@ type Simplifier struct {
 	Signed          bool
 	ExtendedC       bool
 
+	// impure holds the function names whose calls must not be folded, merged
+	// or duplicated.
+	impure map[string]bool
+
 	boolTables map[int][]*Expr
 }
 
@@ -31,13 +35,20 @@ func NewWithOptions(width uint, opt Options) *Simplifier {
 		MaxPasses:       8,
 		Signed:          opt.Signed,
 		ExtendedC:       opt.ExtendedC,
+		impure:          opt.impureSet(),
 	}
 }
 
 // Simplify rewrites an expression until it reaches a fixed point (bounded).
+// An expression that calls a function listed as impure is returned unchanged:
+// folding it could remove calls (f(x) ^ f(x)), merge two calls into one, or
+// change their relative order.
 func (s *Simplifier) Simplify(e *Expr) *Expr {
 	if e == nil {
 		return e
+	}
+	if hasImpureCall(e, s.impure) {
+		return e.Clone()
 	}
 	cur := e
 	for i := 0; i < s.MaxPasses; i++ {
@@ -262,23 +273,28 @@ func (s *Simplifier) foldBinaryConst(op string, a, b uint64) (uint64, bool) {
 	return 0, false
 }
 
-// rewriteBitwise chooses the cheapest of a structural rewrite and an exact
-// bit-level ANF form.
+// rewriteBitwise chooses the cheapest of a structural rewrite, the exact
+// bit-level ANF form, and (when every atom is a 0/1 predicate) a truth table
+// over the {0,1} domain. Comparisons are normalised first so that
+// complementary predicates (a<b and b<=a) become one atom plus a negation and
+// can cancel.
 func (s *Simplifier) rewriteBitwise(e *Expr, depth int) *Expr {
-	structural := s.rewriteBitwiseStructural(e, depth+1)
-	anf := s.anfSimplify(e, depth+1)
-	if anf == nil {
-		return structural
+	if s.ExtendedC {
+		e = normalizePredicates(e)
 	}
-	if structural == nil {
-		return anf
+	best := s.rewriteBitwiseStructural(e, depth+1)
+	consider := func(cand *Expr) {
+		if cand != nil && cand.Cost() < best.Cost() {
+			best = cand
+		}
 	}
-	// Prefer the structural form on equal cost: it usually stays closer to the
-	// original shape and is easier to read.
-	if anf.Cost() < structural.Cost() {
-		return anf
+	if anf := s.anfSimplify(e, depth+1); anf != nil {
+		consider(anf)
 	}
-	return structural
+	if pred := s.predicateSimplify(e, depth+1); pred != nil {
+		consider(pred)
+	}
+	return best
 }
 
 func (s *Simplifier) rewriteBitwiseStructural(e *Expr, depth int) *Expr {
@@ -725,11 +741,6 @@ func flattenSameOp(e *Expr, op string) []*Expr {
 	return []*Expr{e}
 }
 
-type addTerm struct {
-	coeff uint64
-	base  *Expr
-}
-
 func (s *Simplifier) rewriteArithmetic(e *Expr, depth int) *Expr {
 	left := s.rewrite(e.Kids[0], depth+1)
 	right := s.rewrite(e.Kids[1], depth+1)
@@ -758,8 +769,7 @@ func (s *Simplifier) rewriteArithmetic(e *Expr, depth int) *Expr {
 	return Binary(e.Op, left, right)
 }
 
-func (s *Simplifier) multiplyConst(c uint64, e *Expr, depth int) *Expr {
-	m := maskFor(s.Width)
+func (s *Simplifier) multiplyConst(c uint64, e *Expr, depth int) *Expr {	m := maskFor(s.Width)
 	c &= m
 	if c == 0 {
 		return Num(0)
@@ -783,101 +793,6 @@ func (s *Simplifier) multiplyConst(c uint64, e *Expr, depth int) *Expr {
 		return Unary("-", s.multiplyConst(c, e.Kids[0], depth+1))
 	}
 	return Binary("*", Num(c), e)
-}
-
-func (s *Simplifier) combineAdditive(e *Expr) *Expr {
-	m := maskFor(s.Width)
-	var terms []addTerm
-	constant := uint64(0)
-	hasConstant := false
-	var collect func(*Expr, uint64)
-	collect = func(n *Expr, sign uint64) {
-		switch {
-		case n.Kind == KBinary && n.Op == "+":
-			collect(n.Kids[0], sign)
-			collect(n.Kids[1], sign)
-		case n.Kind == KBinary && n.Op == "-":
-			collect(n.Kids[0], sign)
-			collect(n.Kids[1], (^sign+1)&m)
-		case n.Kind == KUnary && n.Op == "-":
-			collect(n.Kids[0], (^sign+1)&m)
-		case n.Kind == KBinary && n.Op == "*":
-			if n.Kids[0].Kind == KNum {
-				collect(n.Kids[1], (sign*n.Kids[0].Num)&m)
-			} else if n.Kids[1].Kind == KNum {
-				collect(n.Kids[0], (sign*n.Kids[1].Num)&m)
-			} else {
-				terms = append(terms, addTerm{coeff: sign, base: n})
-			}
-		case n.Kind == KNum:
-			constant = (constant + sign*n.Num) & m
-			hasConstant = true
-		default:
-			terms = append(terms, addTerm{coeff: sign, base: n})
-		}
-	}
-	collect(e, 1)
-
-	coeffs := map[string]uint64{}
-	bases := map[string]*Expr{}
-	var order []string
-	for _, t := range terms {
-		k := t.base.Key()
-		if _, ok := bases[k]; !ok {
-			bases[k] = t.base
-			order = append(order, k)
-		}
-		coeffs[k] = (coeffs[k] + t.coeff) & m
-	}
-
-	var positive []*Expr
-	var negative []*Expr
-	for _, k := range order {
-		c := coeffs[k]
-		if c == 0 {
-			continue
-		}
-		if c&(1<<(s.Width-1)) != 0 && s.Width > 0 {
-			abs := (^c + 1) & m
-			negative = append(negative, s.multiplyConst(abs, bases[k], 0))
-		} else {
-			positive = append(positive, s.multiplyConst(c, bases[k], 0))
-		}
-	}
-	var res *Expr
-	for _, t := range positive {
-		if res == nil {
-			res = t
-		} else {
-			res = Binary("+", res, t)
-		}
-	}
-	for _, t := range negative {
-		if res == nil {
-			res = Unary("-", t)
-		} else {
-			res = Binary("-", res, t)
-		}
-	}
-	if hasConstant && constant != 0 {
-		if constant&(1<<(s.Width-1)) != 0 && s.Width > 0 && constant != m {
-			neg := (^constant + 1) & m
-			if res == nil {
-				res = Num(neg)
-				res = Unary("-", res)
-			} else {
-				res = Binary("-", res, Num(neg))
-			}
-		} else if res == nil {
-			res = Num(constant)
-		} else {
-			res = Binary("+", res, Num(constant))
-		}
-	}
-	if res == nil {
-		return Num(0)
-	}
-	return res
 }
 
 // formatCost is used when comparing candidates.

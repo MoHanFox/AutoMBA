@@ -8,11 +8,19 @@ import (
 )
 
 // Verification is the result of a sampled differential check between the
-// original and simplified code.
+// original and simplified code. Status is one of:
+//
+//	passed     - every sampled input produced the same observable output
+//	failed     - a sampled input produced a different observable output
+//	unchanged  - the two fragments are identical, so there is nothing to verify
+//	skipped    - the fragments cannot be modelled or no output can be compared
 type Verification struct {
-	Status  string `json:"status"` // passed, failed, skipped
+	Status  string `json:"status"`
 	Cases   int    `json:"cases"`
 	Message string `json:"message,omitempty"`
+	// Unchecked lists the observable names of the original that the simplified
+	// fragment no longer defines, so they could not be compared.
+	Unchecked []string `json:"unchecked,omitempty"`
 }
 
 type vStmt struct {
@@ -89,7 +97,12 @@ type vExec struct {
 	opaque int
 }
 
-func newVExec(width uint, signed bool, roots []string, trial uint64) *vExec {
+// newVExec builds an execution state for one sample. Every scalar that either
+// program can read is initialised from (trial, name), so free scalars - those
+// read before any assignment - still vary between samples. Both programs get
+// the same seeds for the same trial, which is what makes the comparison a
+// differential test instead of two unrelated runs.
+func newVExec(width uint, signed bool, roots []string, vars []string, trial uint64) *vExec {
 	x := &vExec{
 		width:  width,
 		signed: signed,
@@ -99,6 +112,9 @@ func newVExec(width uint, signed bool, roots []string, trial uint64) *vExec {
 	}
 	for _, r := range roots {
 		x.mem[r] = x.hashValue("init:" + r)
+	}
+	for _, v := range vars {
+		x.vars[v] = x.hashValue("var:" + v)
 	}
 	return x
 }
@@ -406,66 +422,163 @@ func VerifyCode(original, simplified string, width uint) Verification {
 	return VerifyCodeWithOptions(original, simplified, width, DefaultOptions())
 }
 
+// readVars collects every scalar name that a program can read.
+func readVars(p vProgram) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range p.stmts {
+		var names []string
+		s.expr.CollectVars(&names, map[string]bool{})
+		for _, n := range names {
+			if !seen[n] {
+				seen[n] = true
+				out = append(out, n)
+			}
+		}
+	}
+	return out
+}
+
+func callNames(e *Expr, dst map[string]bool) {
+	if e == nil {
+		return
+	}
+	if e.Kind == KCall && len(e.Kids) > 0 && e.Kids[0].Kind == KVar {
+		dst[e.Kids[0].Name] = true
+	}
+	for _, k := range e.Kids {
+		callNames(k, dst)
+	}
+}
+
+func programCallsImpure(p vProgram, impure map[string]bool) bool {
+	calls := map[string]bool{}
+	for _, s := range p.stmts {
+		callNames(s.expr, calls)
+	}
+	for name := range calls {
+		if impure[name] {
+			return true
+		}
+	}
+	return false
+}
+
+// checkOutputContract works out which names the simplified fragment still
+// defines. Names that disappeared (locals merged away by Refs/Dead Code) cannot
+// be compared and are reported as unchecked instead of being silently ignored.
+func checkOutputContract(po, ps vProgram) (vars, roots, unchecked []string) {
+	psVars := map[string]bool{}
+	psRoots := map[string]bool{}
+	for _, s := range ps.stmts {
+		if s.isVar {
+			psVars[s.root] = true
+		} else {
+			psRoots[s.root] = true
+		}
+	}
+	for _, v := range po.vars {
+		if psVars[v] {
+			vars = append(vars, v)
+		} else {
+			unchecked = append(unchecked, v)
+		}
+	}
+	for _, r := range po.roots {
+		if psRoots[r] {
+			roots = append(roots, r)
+		} else {
+			unchecked = append(unchecked, "*"+r)
+		}
+	}
+	return vars, roots, unchecked
+}
+
 func VerifyCodeWithOptions(original, simplified string, width uint, opt Options) Verification {
 	if width != 8 && width != 16 && width != 32 && width != 64 {
 		width = 32
 	}
 	if strings.TrimSpace(original) == strings.TrimSpace(simplified) {
-		return Verification{Status: "passed", Cases: 0, Message: "Input and output are identical"}
+		return Verification{Status: "unchanged", Cases: 0, Message: "输出与输入相同，没有发生可验证的变换"}
 	}
 	po, ok := parseVProgram(original, width)
 	if !ok {
-		return Verification{Status: "skipped", Message: "Verification supports straight-line assignments only"}
+		return Verification{Status: "skipped", Message: "验证仅支持直线赋值代码，输入无法建模"}
 	}
 	ps, ok := parseVProgram(simplified, width)
 	if !ok {
-		return Verification{Status: "skipped", Message: "Verification supports straight-line assignments only"}
+		return Verification{Status: "skipped", Message: "验证仅支持直线赋值代码，结果无法建模"}
+	}
+	if impure := opt.impureSet(); len(impure) > 0 {
+		if programCallsImpure(po, impure) || programCallsImpure(ps, impure) {
+			return Verification{
+				Status:  "skipped",
+				Message: "抽样执行无法建模非纯函数的副作用与返回值变化，不能据此判定等价",
+			}
+		}
+	}
+
+	compareVars, compareRoots, unchecked := checkOutputContract(po, ps)
+	if len(compareVars) == 0 && len(compareRoots) == 0 {
+		return Verification{
+			Status:    "skipped",
+			Message:   "原始程序与化简结果没有共同的输出，无法确定输出契约",
+			Unchecked: unchecked,
+		}
+	}
+
+	// Both runs must see the same inputs, including free scalars that are read
+	// before any assignment.
+	seedsVars := map[string]bool{}
+	var seedVars []string
+	for _, v := range append(readVars(po), readVars(ps)...) {
+		if !seedsVars[v] {
+			seedsVars[v] = true
+			seedVars = append(seedVars, v)
+		}
+	}
+	seedsRoots := map[string]bool{}
+	var seedRoots []string
+	for _, r := range append(append([]string{}, po.roots...), ps.roots...) {
+		if !seedsRoots[r] {
+			seedsRoots[r] = true
+			seedRoots = append(seedRoots, r)
+		}
 	}
 
 	const trials = 256
-	if len(po.roots) == 0 {
-		// Compare scalar variables only if both programs define all of them.
-		have := map[string]bool{}
-		for _, s := range ps.stmts {
-			if s.isVar {
-				have[s.root] = true
-			}
-		}
-		for _, v := range po.vars {
-			if !have[v] {
-				return Verification{Status: "skipped", Message: "No common memory references to verify"}
-			}
-		}
-	}
-
 	for trial := 0; trial < trials; trial++ {
-		xo := newVExec(width, opt.Signed, po.roots, uint64(trial))
-		xs := newVExec(width, opt.Signed, ps.roots, uint64(trial))
+		xo := newVExec(width, opt.Signed, seedRoots, seedVars, uint64(trial))
+		xs := newVExec(width, opt.Signed, seedRoots, seedVars, uint64(trial))
 		if !xo.run(po) || !xs.run(ps) {
-			return Verification{Status: "skipped", Cases: trial, Message: "Could not evaluate one of the programs"}
+			return Verification{Status: "skipped", Cases: trial, Message: "无法对其中一方求值", Unchecked: unchecked}
 		}
-		for _, root := range po.roots {
+		for _, root := range compareRoots {
 			if xo.mem[root] != xs.mem[root] {
 				return Verification{
 					Status: "failed",
 					Cases:  trial + 1,
-					Message: fmt.Sprintf("memory *%s differs in sample %d: original %#x, simplified %#x",
-						root, trial+1, xo.mem[root], xs.mem[root]),
+					Message: fmt.Sprintf("采样 %d：*%s 不一致，原始 %#x，化简 %#x",
+						trial+1, root, xo.mem[root], xs.mem[root]),
+					Unchecked: unchecked,
 				}
 			}
 		}
-		if len(po.roots) == 0 {
-			for _, v := range po.vars {
-				if xo.vars[v] != xs.vars[v] {
-					return Verification{
-						Status: "failed",
-						Cases:  trial + 1,
-						Message: fmt.Sprintf("%s differs in sample %d: original %#x, simplified %#x",
-							v, trial+1, xo.vars[v], xs.vars[v]),
-					}
+		for _, v := range compareVars {
+			if xo.vars[v] != xs.vars[v] {
+				return Verification{
+					Status: "failed",
+					Cases:  trial + 1,
+					Message: fmt.Sprintf("采样 %d：%s 不一致，原始 %#x，化简 %#x",
+						trial+1, v, xo.vars[v], xs.vars[v]),
+					Unchecked: unchecked,
 				}
 			}
 		}
 	}
-	return Verification{Status: "passed", Cases: trials, Message: fmt.Sprintf("passed %d sampled differential checks", trials)}
+	msg := fmt.Sprintf("已通过 %d 组确定性抽样差分校验", trials)
+	if len(unchecked) > 0 {
+		msg += fmt.Sprintf("；化简结果不再定义的名称未参与比较：%s", strings.Join(unchecked, ", "))
+	}
+	return Verification{Status: "passed", Cases: trials, Message: msg, Unchecked: unchecked}
 }

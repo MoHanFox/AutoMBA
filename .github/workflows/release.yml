@@ -34,28 +34,41 @@ jobs:
           go mod tidy
           go build -trimpath -ldflags "-s -w -H=windowsgui" -o AutoMBA.exe .
           go build -trimpath -ldflags "-s -w" -o automba-cli.exe .
+          go test ./...
 
       - name: Package release
         shell: pwsh
         run: |
+          $ver = "${{ github.ref_name }}"
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item AutoMBA.exe dist/automba-v1.0.0.exe
+          Copy-Item AutoMBA.exe "dist/automba-$ver.exe"
           Copy-Item automba-cli.exe dist/automba-cli.exe
           Copy-Item README.md, README.zh-CN.md, LICENSE -Destination dist
-          Compress-Archive -Path dist/* -DestinationPath AutoMBA-v1.0.0-win64.zip -Force
+          Compress-Archive -Path dist/* -DestinationPath "AutoMBA-$ver-win64.zip" -Force
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          name: AutoMBA v1.0.0
+          name: AutoMBA ${{ github.ref_name }}
           generate_release_notes: true
           body: |
-            AutoMBA v1.0.0 — Windows x64
+            AutoMBA ${{ github.ref_name }} — Windows x64
 
             Included:
-            - `automba-v1.0.0.exe` — GUI
+            - `automba-${{ github.ref_name }}.exe` — GUI
             - `automba-cli.exe` — CLI
             - README (English / Chinese) and MIT license
 
             WebView2 Runtime is required for the GUI. Z3 is not bundled; install `z3-solver` or Z3 and select its path in Settings → Equivalence check → Z3 / SMT.
-          files: AutoMBA-v1.0.0-win64.zip
+
+            **Highlights**
+            - Mixed MBA identities: `(a|b)+(a&b)`, `(a|b)-(a&b)`, `(a&b)+(a^b)`, `(a|b)-(~a&b)`, `(a^b)±2*(a&b)`, `a+b-2*(a&b)`, `a+(~a&b)`
+            - Shift folding: `(x<<3)+(x<<1)` → `x*10`
+            - Bitwise-negation folding: `~x + 1` → `-x`
+            - Complementary predicates: `(x==y)|(x!=y)` → `1`, `(x<=y)&(x>y)` → `0`
+            - CSE: no more reuse across a dependency write, no unprofitable or unused temporaries
+            - Merge mode: definitions that are still read after invalidation are preserved; self-referencing definitions fold correctly
+            - Sampling verifier: free scalars are seeded per trial, scalar and memory outputs are compared together, uncomparable names are reported, impure calls force `skipped`, identical fragments report `unchanged`
+            - Deep/merge fallbacks keep `Signed` / `Extended C`
+            - Settings file survives a UTF-8 BOM
+          files: AutoMBA-${{ github.ref_name }}-win64.zip

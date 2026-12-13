@@ -76,7 +76,14 @@ func ProcessWithOptions(code string, width uint, iterate bool, opt Options) Proc
 		cur = EliminateCSE(cur, width, opt.Signed)
 	}
 	if opt.DeadCode {
-		cur = RemoveDeadCode(cur, width)
+		trimmed := RemoveDeadCode(cur, width)
+		if strings.TrimSpace(trimmed) == "" && strings.TrimSpace(cur) != "" {
+			// Without a keep list there is no way to know which locals are the
+			// real output, and deleting everything is never the intent.
+			warnings = append(warnings, "Dead Code 会删除全部语句，已跳过该步骤（可改用引用模式指定要保留的变量）")
+		} else {
+			cur = trimmed
+		}
 	}
 	res.Output = cur
 	res.Changed = cur != code
@@ -113,7 +120,7 @@ func processOnce(code string, width uint, opt Options) (string, int, int, []stri
 	// A single expression (possibly spread over several lines).
 	if e, err := ParseExpression(trimmed); err == nil {
 		out := s.Simplify(e).Format(width)
-		return out, 1, 1, nil, nil
+		return out, 1, changedCount(trimmed, out), nil, nil
 	}
 
 	// No statement separators: treat the text as assignment/return, or, as a
@@ -125,7 +132,7 @@ func processOnce(code string, width uint, opt Options) (string, int, int, []stri
 			return out, 1, simplified, warns, nil
 		}
 		if out, ok := processExpressionLines(code, s, width); ok {
-			return out, countNonEmptyLines(code), countNonEmptyLines(code), nil, nil
+			return out, countNonEmptyLines(code), changedLines(code, out), nil, nil
 		}
 		return code, 0, 0, []string{"无法解析输入，已原样保留"}, nil
 	}
@@ -307,10 +314,7 @@ func processChunk(chunk string, s *Simplifier, ds *deepState) (string, int, int,
 			if hasSemi {
 				newBody += ";"
 			}
-			if strings.TrimSpace(newBody) == strings.TrimSpace(body) {
-				return leading + newBody, 1, 0, nil
-			}
-			return leading + newBody, 1, 1, nil
+			return leading + newBody, 1, changedStmt(body, newBody), nil
 		}
 		// A bare expression statement, e.g. "x + x;" or a final expression
 		// without a semicolon.
@@ -320,11 +324,7 @@ func processChunk(chunk string, s *Simplifier, ds *deepState) (string, int, int,
 			if hasSemi {
 				newBody += ";"
 			}
-			changed := 0
-			if newBody != strings.TrimSpace(body) {
-				changed = 1
-			}
-			return leading + newBody, 1, changed, nil
+			return leading + newBody, 1, changedStmt(body, newBody), nil
 		}
 		return orig, 0, 0, nil
 	}
@@ -361,11 +361,7 @@ func processChunk(chunk string, s *Simplifier, ds *deepState) (string, int, int,
 	if hasSemi {
 		newBody += ";"
 	}
-	changed := 0
-	if newBody != body {
-		changed = 1
-	}
-	return leading + newBody, 1, changed, nil
+	return leading + newBody, 1, changedStmt(body, newBody), nil
 }
 
 func stripReturn(body string) (string, bool) {
@@ -422,6 +418,57 @@ func countNonEmptyLines(code string) int {
 	n := 0
 	for _, l := range strings.Split(code, "\n") {
 		if strings.TrimSpace(l) != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// stripSpace removes all whitespace so that a pure reformatting is not counted
+// as a simplification.
+func stripSpace(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// changedCount reports 1 when the text content actually changed, ignoring
+// whitespace.
+func changedCount(before, after string) int {
+	if stripSpace(before) == stripSpace(after) {
+		return 0
+	}
+	return 1
+}
+
+// changedStmt is changedCount for one C statement: the trailing semicolon is
+// not part of the content.
+func changedStmt(before, after string) int {
+	return changedCount(
+		strings.TrimSuffix(strings.TrimSpace(before), ";"),
+		strings.TrimSuffix(strings.TrimSpace(after), ";"),
+	)
+}
+
+// changedLines counts the lines whose content actually changed.
+func changedLines(before, after string) int {
+	a := strings.Split(before, "\n")
+	b := strings.Split(after, "\n")
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return len(a)
+		}
+		return len(b)
+	}
+	n := 0
+	for i := range a {
+		if stripSpace(a[i]) != stripSpace(b[i]) {
 			n++
 		}
 	}

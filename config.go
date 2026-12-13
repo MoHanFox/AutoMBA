@@ -72,6 +72,9 @@ func loadAppConfig() appConfig {
 		_ = writeAppConfig(cfg)
 		return cfg
 	}
+	// Notepad saves UTF-8 with a BOM; encoding/json rejects it, which used to
+	// reset the whole configuration.
+	data = []byte(strings.TrimPrefix(string(data), "\ufeff"))
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		cfg = defaultAppConfig()
 		_ = writeAppConfig(cfg)

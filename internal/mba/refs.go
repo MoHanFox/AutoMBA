@@ -31,10 +31,12 @@ func ProcessRefsWithOptions(code string, width uint, keepRefs string, preserveSi
 	}
 	keep := parseKeepRefs(keepRefs)
 	if len(keep) == 0 {
-		return Process(code, width, false)
+		out := ProcessWithOptions(code, width, false, opt)
+		out.Warnings = append(out.Warnings, "未指定根变量，已退化为普通化简（保留原算术语义）")
+		return out
 	}
 	if hasControlFlow(code) {
-		out := Process(code, width, false)
+		out := ProcessWithOptions(code, width, false, opt)
 		out.Warnings = append(out.Warnings, "检测到控制流，已退化为逐表达式化简（未做引用合并）")
 		return out
 	}
@@ -44,6 +46,7 @@ func ProcessRefsWithOptions(code string, width uint, keepRefs string, preserveSi
 		width:    width,
 		keep:     keep,
 		defs:     map[string]*defEntry{},
+		pending:  map[string]*defEntry{},
 		maxNodes: 40000,
 		preserve: preserveSideEffects,
 		impure:   opt.impureSet(),
@@ -57,7 +60,14 @@ func ProcessRefsWithOptions(code string, width uint, keepRefs string, preserveSi
 		out = EliminateCSE(out, width, opt.Signed)
 	}
 	if opt.DeadCode {
-		out = RemoveDeadCode(out, width)
+		// The keep list is the output contract of this mode: never drop an
+		// assignment to a requested root variable.
+		trimmed := RemoveDeadCodeWithKeeps(out, width, keep)
+		if strings.TrimSpace(trimmed) == "" && strings.TrimSpace(out) != "" {
+			res.Warnings = append(res.Warnings, "Dead Code 会删除全部语句，已跳过该步骤")
+		} else {
+			out = trimmed
+		}
 	}
 	res.Output = out
 	res.Changed = res.Output != code
@@ -78,6 +88,13 @@ type defEntry struct {
 	pure bool
 	used int
 	line string
+	// text is the statement that recreates this definition when a later
+	// statement still reads the variable after the substitution was dropped.
+	text string
+	// missed counts reads that could not be expanded: the definition had been
+	// invalidated, or the expansion limit was hit. Only then must the
+	// defining statement stay in the output.
+	missed int
 }
 
 type refOut struct {
@@ -90,6 +107,7 @@ type refsProcessor struct {
 	width      uint
 	keep       map[string]bool
 	defs       map[string]*defEntry
+	pending    map[string]*defEntry
 	out        []refOut
 	warnings   []string
 	maxNodes   int
@@ -127,23 +145,38 @@ func parseKeepRefs(s string) map[string]bool {
 	return res
 }
 
+// output emits the merged statements. A folded definition is re-emitted only
+// when a later read could not be expanded (invalidated definition or expansion
+// limit); a name that merely reappears inside an inlined expression is a
+// reference to the original input variable, not to the eliminated one.
 func (rp *refsProcessor) output() string {
-	var lines []string
-	for _, o := range rp.out {
+	lines := make([]string, len(rp.out))
+	for i := len(rp.out) - 1; i >= 0; i-- {
+		o := rp.out[i]
 		if o.text != "" {
-			lines = append(lines, o.text)
+			lines[i] = o.text
 			continue
 		}
 		if o.def == nil {
 			continue
 		}
+		if o.def.missed > 0 && o.def.text != "" {
+			lines[i] = o.def.text
+			continue
+		}
 		if o.def.used == 0 && !o.def.pure {
 			// Preserve the side effect of a call/load whose value was never
 			// consumed.
-			lines = append(lines, o.def.line+o.def.expr.Format(rp.width)+";")
+			lines[i] = o.def.line + o.def.expr.Format(rp.width) + ";"
 		}
 	}
-	return strings.Join(lines, "\n")
+	var out []string
+	for _, line := range lines {
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func (rp *refsProcessor) processChunk(chunk string) {
@@ -202,12 +235,26 @@ func (rp *refsProcessor) processChunk(chunk string) {
 		rp.warnings = append(rp.warnings, fmt.Sprintf("无法解析表达式 %q，已原样保留", truncate(rhs, 70)))
 		return
 	}
-	e = rp.subst(e)
-	simplified := rp.s.Simplify(e)
 
 	name, isSimple := simpleLHSVar(prefix)
 	root := rootIdent(prefix)
 	kept := rp.keep[root]
+
+	// A function listed as impure may have side effects, or may return a
+	// different value on every call. Such a statement must stay verbatim:
+	// simplifying it could delete both calls (x ^ x) or duplicate one call
+	// while inlining.
+	if hasImpureCall(e, rp.impure) {
+		rp.emit(leading + prefix + " " + at.op + " " + e.Format(rp.width) + semiIf(hasSemi))
+		if isSimple && root != "" {
+			rp.invalidate(name)
+			delete(rp.defs, name)
+		}
+		return
+	}
+
+	e = rp.subst(e)
+	simplified := rp.s.Simplify(e)
 
 	if isSimple && root != "" && !kept && at.op == "=" {
 		pure := isPureExpr(simplified)
@@ -220,8 +267,12 @@ func (rp *refsProcessor) processChunk(chunk string) {
 			return
 		}
 		rp.invalidate(name)
-		def := &defEntry{name: name, expr: simplified, pure: pure, line: leading}
+		def := &defEntry{
+			name: name, expr: simplified, pure: pure, line: leading,
+			text: leading + prefix + " = " + simplified.Format(rp.width) + semiIf(hasSemi),
+		}
 		rp.defs[name] = def
+		rp.pending[name] = def
 		rp.out = append(rp.out, refOut{def: def})
 		rp.eliminated++
 		return
@@ -239,8 +290,12 @@ func (rp *refsProcessor) processChunk(chunk string) {
 			return
 		}
 		rp.invalidate(name)
-		def := &defEntry{name: name, expr: combined, pure: pure, line: leading}
+		def := &defEntry{
+			name: name, expr: combined, pure: pure, line: leading,
+			text: leading + prefix + " " + at.op + " " + simplified.Format(rp.width) + semiIf(hasSemi),
+		}
 		rp.defs[name] = def
+		rp.pending[name] = def
 		rp.out = append(rp.out, refOut{def: def})
 		rp.eliminated++
 		return
@@ -277,7 +332,10 @@ func (rp *refsProcessor) invalidate(name string) {
 }
 
 func (rp *refsProcessor) subst(e *Expr) *Expr {
-	if e == nil || len(rp.defs) == 0 {
+	if e == nil {
+		return e
+	}
+	if len(rp.defs) == 0 && len(rp.pending) == 0 {
 		return e
 	}
 	count := 0
@@ -288,17 +346,26 @@ func (rp *refsProcessor) subst(e *Expr) *Expr {
 			return n
 		}
 		if n.Kind == KVar {
-			if def, ok := rp.defs[n.Name]; ok && !stack[n.Name] {
+			def, ok := rp.defs[n.Name]
+			if ok && !stack[n.Name] {
 				def.used++
 				count += def.expr.Cost()
 				if count > rp.maxNodes {
 					rp.warnings = append(rp.warnings, "表达式展开过大，已停止继续内联部分变量")
+					def.missed++
 					return n.Clone()
 				}
 				stack[n.Name] = true
 				r := rec(def.expr.Clone(), depth+1)
 				delete(stack, n.Name)
 				return r
+			}
+			if !ok {
+				// The definition was invalidated earlier, so this read cannot
+				// be expanded and its statement has to stay in the output.
+				if pending, seen := rp.pending[n.Name]; seen {
+					pending.missed++
+				}
 			}
 			return n.Clone()
 		}

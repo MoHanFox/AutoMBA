@@ -108,21 +108,23 @@ func ProcessDeepWithOptions(code string, width uint, opt Options) ProcessResult 
 		res.Output = out
 		res.Changed = out != code
 		res.Statements = 1
-		res.Simplified = 1
+		res.Simplified = changedCount(strings.TrimSpace(code), out)
 		res.Passes = 1
 		return res
 	}
 
 	if !hasTopLevelSemicolon(code) {
 		if findAssignment(strings.TrimSpace(code)) == nil {
-			return Process(code, width, false)
+			return ProcessWithOptions(code, width, false, opt)
 		}
 	}
 
 	// Substitution is only sound for straight-line code. Fall back to the
-	// ordinary per-expression pass when control flow is present.
+	// ordinary per-expression pass when control flow is present. The fallback
+	// only drops optimization power: the user's arithmetic semantics
+	// (Signed, ExtendedC) and pass options must survive it.
 	if hasControlFlow(code) {
-		res := Process(code, width, false)
+		res := ProcessWithOptions(code, width, false, opt)
 		res.Warnings = append(res.Warnings, "检测到控制流，已退化为逐表达式化简（不做跨语句传播）")
 		return res
 	}
@@ -157,7 +159,12 @@ func ProcessDeepWithOptions(code string, width uint, opt Options) ProcessResult 
 		cur = EliminateCSE(cur, width, opt.Signed)
 	}
 	if opt.DeadCode {
-		cur = RemoveDeadCode(cur, width)
+		trimmed := RemoveDeadCode(cur, width)
+		if strings.TrimSpace(trimmed) == "" && strings.TrimSpace(cur) != "" {
+			warnings = append(warnings, "Dead Code 会删除全部语句，已跳过该步骤（请用引用模式指定要保留的变量）")
+		} else {
+			cur = trimmed
+		}
 	}
 	res.Output = cur
 	res.Changed = cur != code

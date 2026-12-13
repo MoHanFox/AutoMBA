@@ -95,6 +95,13 @@ func rawVars(body string) []string {
 // RemoveDeadCode removes pure scalar assignments whose value is never used
 // later. Calls and memory reads are kept because they may have side effects.
 func RemoveDeadCode(code string, width uint) string {
+	return RemoveDeadCodeWithKeeps(code, width, nil)
+}
+
+// RemoveDeadCodeWithKeeps is RemoveDeadCode with an explicit output contract:
+// assignments to the listed variables are always kept, even when nothing reads
+// them later in this fragment.
+func RemoveDeadCodeWithKeeps(code string, width uint, keep map[string]bool) string {
 	chunks := splitStatements(code)
 	stmts := make([]postStmt, len(chunks))
 	for i, ch := range chunks {
@@ -105,14 +112,14 @@ func RemoveDeadCode(code string, width uint) string {
 		stmts[i] = ps
 	}
 	used := map[string]bool{}
-	keep := make([]bool, len(stmts))
+	kept := make([]bool, len(stmts))
 	for i := len(stmts) - 1; i >= 0; i-- {
 		ps := stmts[i]
-		if ps.simple && ps.op == "=" && !used[ps.name] && isPureExpr(ps.rhs) {
-			keep[i] = false
+		if ps.simple && ps.op == "=" && !used[ps.name] && !keep[ps.name] && isPureExpr(ps.rhs) {
+			kept[i] = false
 			continue
 		}
-		keep[i] = true
+		kept[i] = true
 		if ps.rhs != nil {
 			for _, v := range varsInExpr(ps.rhs) {
 				used[v] = true
@@ -132,7 +139,7 @@ func RemoveDeadCode(code string, width uint) string {
 	}
 	var b strings.Builder
 	for i, ps := range stmts {
-		if keep[i] {
+		if kept[i] {
 			b.WriteString(ps.chunk)
 		}
 	}
@@ -216,11 +223,23 @@ func EliminateCSE(code string, width uint, signed bool) string {
 		temp string
 		expr *Expr
 		at   int
+		used int
 	}
 	var reps []replacement
 	for _, c := range list {
+		// Only materialize a temporary when it pays for its own declaration:
+		// the extracted expression replaces count uses, but it still has to be
+		// written once and declared with a type and a name.
+		if !cseProfitable(c.count, c.expr.Cost()) {
+			continue
+		}
+		// The temporary is evaluated before statement c.first and is only
+		// usable while every dependency keeps its value. Statement c.first
+		// itself is included: its right-hand side still sees the old values,
+		// but a write performed by that statement invalidates the cached value
+		// for every later use.
 		safe := true
-		for i := c.first + 1; i <= c.last && safe; i++ {
+		for i := c.first; i <= c.last && safe; i++ {
 			ps := stmts[i]
 			if ps.simple {
 				if c.vars[ps.name] {
@@ -246,18 +265,33 @@ func EliminateCSE(code string, width uint, signed bool) string {
 		return code
 	}
 
-	// Replace occurrences in statement ASTs.
+	// Replace occurrences in statement ASTs and count real uses: a candidate
+	// nested inside a bigger one can lose all its occurrences to the outer
+	// temporary, and declaring it would leave an unused variable behind.
 	for i := 0; i < len(stmts); i++ {
 		ps := &stmts[i]
 		if ps.rhs == nil {
 			continue
 		}
-		for _, r := range reps {
+		for ri := range reps {
+			r := &reps[ri]
 			if i < r.at {
 				continue
 			}
-			ps.rhs = replaceSubexpr(ps.rhs, r.expr.Key(), Var(r.temp))
+			var n int
+			ps.rhs, n = replaceSubexprCount(ps.rhs, r.expr.Key(), Var(r.temp))
+			r.used += n
 		}
+	}
+	live := reps[:0]
+	for _, r := range reps {
+		if r.used > 0 {
+			live = append(live, r)
+		}
+	}
+	reps = live
+	if len(reps) == 0 {
+		return code
 	}
 
 	var b strings.Builder
@@ -310,15 +344,35 @@ func cseType(width uint, signed bool) string {
 }
 
 func replaceSubexpr(e *Expr, key string, repl *Expr) *Expr {
+	out, _ := replaceSubexprCount(e, key, repl)
+	return out
+}
+
+// replaceSubexprCount replaces every occurrence of key and reports how many
+// nodes were substituted.
+func replaceSubexprCount(e *Expr, key string, repl *Expr) (*Expr, int) {
 	if e == nil {
-		return nil
+		return nil, 0
 	}
 	if e.Key() == key {
-		return repl.Clone()
+		return repl.Clone(), 1
 	}
 	out := e.Clone()
+	n := 0
 	for i, k := range e.Kids {
-		out.Kids[i] = replaceSubexpr(k, key, repl)
+		var c int
+		out.Kids[i], c = replaceSubexprCount(k, key, repl)
+		n += c
 	}
-	return out
+	return out, n
+}
+
+// cseProfitable reports whether extracting an expression used count times
+// shrinks the statement text overall. The declaration costs roughly a type, a
+// name, "=" and ";" (4 tokens); every use costs one name.
+func cseProfitable(count, cost int) bool {
+	if count < 2 || cost < 2 {
+		return false
+	}
+	return count*cost > cost+count+4
 }

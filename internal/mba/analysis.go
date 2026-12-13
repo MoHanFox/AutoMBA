@@ -33,12 +33,19 @@ func analyzeStmts(code string, width uint) []analyzedStmt {
 	chunks := splitStatements(code)
 	var out []analyzedStmt
 	offset := 0
+	line, lineOffset := 1, 0
 	for _, chunk := range chunks {
-		line := strings.Count(code[:minInt(offset, len(code))], "\n") + 1
+		start := offset
 		offset += len(chunk)
 		ps, ok := parsePostStmt(chunk)
 		if !ok || ps.rhs == nil {
 			continue
+		}
+		// The statement starts at its first non-space byte, so leading blank
+		// lines and indentation belong to the previous statement's chunk.
+		if i := firstNonSpaceIndex(chunk); i >= 0 {
+			line += strings.Count(code[lineOffset:start+i], "\n")
+			lineOffset = start + i
 		}
 		a := analyzedStmt{op: ps.op, rhs: ps.rhs.Format(width), line: line, valid: true}
 		if ps.simple {
@@ -57,11 +64,47 @@ func analyzeStmts(code string, width uint) []analyzedStmt {
 	return out
 }
 
-func minInt(a, b int) int {
-	if a < b {
-		return a
+func firstNonSpaceIndex(s string) int {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		}
+		return i
 	}
-	return b
+	return -1
+}
+
+// matchOutputs pairs each input statement with the output statement that
+// corresponds to it. Matching by name alone is wrong when a variable is
+// assigned more than once: the last output assignment would be compared with
+// every input assignment, inventing transformations that never happened. The
+// queues consume output statements in source order instead.
+func matchOutputs(in, out []analyzedStmt) map[int]analyzedStmt {
+	queues := map[string][]int{}
+	for i, s := range out {
+		key := statementKey(s)
+		queues[key] = append(queues[key], i)
+	}
+	matched := map[int]analyzedStmt{}
+	for i, s := range in {
+		key := statementKey(s)
+		q := queues[key]
+		if len(q) == 0 {
+			continue
+		}
+		matched[i] = out[q[0]]
+		queues[key] = q[1:]
+	}
+	return matched
+}
+
+func statementKey(s analyzedStmt) string {
+	key := s.name
+	if s.mem {
+		key = s.name + s.op
+	}
+	return key
 }
 
 // AnalyzeDefinitions builds variable definitions and a coarse transformation
@@ -69,22 +112,11 @@ func minInt(a, b int) int {
 func AnalyzeDefinitions(input, output string, width uint) ([]Definition, []Step) {
 	in := analyzeStmts(input, width)
 	out := analyzeStmts(output, width)
-	outByKey := map[string]analyzedStmt{}
-	for _, s := range out {
-		key := s.name
-		if s.mem {
-			key = s.name + s.op
-		}
-		outByKey[key] = s
-	}
+	matched := matchOutputs(in, out)
 	defsByName := map[string]Definition{}
 	var steps []Step
-	for _, s := range in {
-		key := s.name
-		if s.mem {
-			key = s.name + s.op
-		}
-		o, found := outByKey[key]
+	for i, s := range in {
+		o, found := matched[i]
 		reason := "kept"
 		after := s.rhs
 		if !found {

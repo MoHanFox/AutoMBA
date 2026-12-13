@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**Version 1.0.0** · [Download Windows x64](https://github.com/MoHanFox/AutoMBA/releases/tag/v1.0.0)
+**Version 1.1.0** · [Download Windows x64](https://github.com/MoHanFox/AutoMBA/releases/tag/v1.1.0)
 
 A desktop MBA (Mixed Boolean-Arithmetic) deobfuscator for decompiler-style C snippets, written in Go with a WebView2 UI.
 
@@ -161,12 +161,39 @@ The parser supports ternary `?:`, comparison and logical operators, casts, membe
 
 Root-variable merge is dataflow-oriented. By default, calls and memory reads may be inlined or duplicated. This is useful for algebraic analysis but does not guarantee the original evaluation order or call count.
 
-Enable **Preserve side effects** to keep call/load results in temporaries. Calls listed under the function icon (**Non-pure functions**) are never inlined, even in aggressive mode.
+Enable **Preserve side effects** to keep call/load results in temporaries. Calls listed under the function icon (**Non-pure functions**) are never inlined, even in aggressive mode; the statement is kept verbatim, because folding it could delete calls (`f(x) ^ f(x)`) or duplicate one.
+
+A folded temporary whose substitution becomes invalid is re-emitted verbatim when a later statement still reads it (for example `t = x + 1; x = 4; y = t;`). Merging therefore never introduces a read of a variable that the fragment no longer defines; when inlining is not safe, the original assignment stays.
+
+Falling back from deep or merge mode (no root variables given, or control flow present) only costs optimization power: `Signed` and `Extended C` are preserved, so `y = 0xFFFFFFFF >> 1;` still yields `y = -1;` in every mode.
+
+### Mixed Boolean-Arithmetic identities
+
+The additive pass recognises the classic decompiler MBAs. Every rule is an identity in Z/(2^width), so it holds for signed and unsigned arithmetic alike:
+
+| pattern | result |
+|---|---|
+| `(a\|b) + (a&b)` | `a + b` |
+| `(a\|b) - (a&b)` | `a ^ b` |
+| `(a&b) + (a^b)` | `a \| b` |
+| `(a\|b) - (~a&b)` | `a` |
+| `(a^b) + 2*(a&b)` | `a + b` |
+| `(a^b) - 2*(~a&b)` | `a - b` |
+| `a + b - 2*(a&b)` | `a ^ b` |
+| `a + (~a&b)` | `a \| b` |
+
+Also folded:
+
+- **Shifts**: `(x<<3) + (x<<1)` becomes `0xA * x`; a shift that stands alone keeps its `x << n` spelling.
+- **Bitwise negation**: `~x + 1` becomes `-x` (both spellings are generated and the shorter one wins, so a bare `~x` stays `~x`).
+- **Complementary predicates**: `!=`, `<=`, `>=` and `>` are normalised to `==`/`<` plus `^ 1`, and when every operand of a bitwise expression is a 0/1 predicate the result is evaluated over the `{0,1}` domain, so `(x==y) | (x!=y)` becomes `1` and `(x<=y) & (x>y)` becomes `0`. A standalone comparison keeps its original spelling.
+
+The rules match additive chains of two or three terms whose operands are structurally identical, which covers the shapes decompilers emit. When no rule matches the expression is left alone: nothing is rewritten on a guess.
 
 ### CSE and dead code
 
-- **Dead code elimination** only removes pure scalar assignments that are not used later. Calls and memory reads are retained because they may have side effects.
-- **CSE** only considers pure subexpressions that occur at least twice and are stable (their input variables are not assigned between first and last use). It inserts width-appropriate temporaries such as `int __cse1` or `unsigned int __cse1`.
+- **Dead code elimination** only removes pure scalar assignments that are not used later. Calls and memory reads are retained because they may have side effects. In root-variable mode the keep list is the output contract: assignments to those variables are never deleted. If a pass would delete every statement, it is skipped with a warning instead of returning an empty result.
+- **CSE** only considers pure subexpressions that occur at least twice and are stable. Stability covers every statement from the *first* use to the last one, including the first statement itself: the temporary is evaluated before it, so a write to a dependency performed by that statement invalidates the cached value for later uses. It inserts width-appropriate temporaries such as `int __cse1` or `unsigned int __cse1`. A temporary is only materialized when it pays for its own declaration (`count * cost > cost + count + 4`), and a candidate that loses all its occurrences to a bigger one is not declared, so the pass never makes a fragment longer or leaves an unused variable behind.
 
 ### Equivalence check
 
@@ -174,7 +201,13 @@ The **Equivalence** dropdown has three modes:
 
 - **None** — skip verification.
 - **Sampled** — execute the original and simplified programs over 256 deterministic samples. Calls and memory loads are modeled as deterministic external values. This is a strong sanity check, **not a formal proof**.
+  - Every scalar that either fragment can read is seeded from `(sample, name)`, so free scalars that are read before any assignment still vary between samples; both fragments see the same input in the same sample.
+  - Both scalar outputs and memory writes are compared. If the simplified fragment no longer defines a name, that name cannot be compared: it is reported as unchecked instead of being silently dropped from the comparison.
+  - If the fragments call a function listed as **non-pure**, the sampled check reports `skipped`, because deterministic sampling cannot model side effects or a changed return value.
+  - `unchanged` means the two fragments are identical, so there was nothing to verify.
 - **Z3 / SMT** — export a QF_AUFBV SMT-LIB script and invoke Z3. Calls, array loads and pointer dereferences become uninterpreted functions; `if/else` is merged with `ite`, and member access (`s.x`, `p->x`) is modeled as a symbolic memory cell. `switch` cases with a trailing `break` are lowered to guarded branches. `while`/`for`/`do` are unrolled to a bounded number of iterations and reported as **bounded**, not as a full proof. `goto`, `return`, `continue`, loop-`break` and `switch` fallthrough are still reported as `skipped`. If Z3 is not installed, verification reports `skipped` with an instruction instead of silently falling back.
+
+`simplified` in the stats bar counts statements whose *content* actually changed; a pure reformatting (for example `x+1` -> `x + 1`) or a statement that merely parsed successfully is not counted.
 
 ### Installing Z3 and selecting the path
 
